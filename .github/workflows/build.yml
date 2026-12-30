@@ -1,0 +1,60 @@
+name: Build AUR package
+
+on:
+  workflow_dispatch:
+    inputs:
+      package:
+        description: AUR package name
+        type: string
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container:
+      image: archlinux:latest
+    defaults:
+      run:
+        shell: bash
+    env:
+      PACKAGE: ${{ inputs.package }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Install build tools
+        run: |
+          pacman -Syu --noconfirm --needed base-devel git sudo github-cli
+          useradd -m builder
+          echo 'builder ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/builder
+
+      - name: Build package
+        run: |
+          set -euo pipefail
+          git clone --depth 1 "https://aur.archlinux.org/$PACKAGE.git" work
+          chown -R builder:builder work
+          cd work
+          sudo -u builder makepkg -s --noconfirm
+          mkdir -p "$GITHUB_WORKSPACE/out"
+          cp ./*.pkg.tar.zst "$GITHUB_WORKSPACE/out/"
+
+      - name: Upload to release
+        run: |
+          set -euo pipefail
+          cd out
+          if gh release view "$PACKAGE" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release view "$PACKAGE" --repo "$GITHUB_REPOSITORY" \
+              --json assets --jq '.assets[].name' |
+            while read -r name; do
+              gh release delete-asset "$PACKAGE" "$name" --yes --repo "$GITHUB_REPOSITORY"
+            done
+            gh release upload "$PACKAGE" ./*.pkg.tar.zst --repo "$GITHUB_REPOSITORY"
+            gh release edit "$PACKAGE" --repo "$GITHUB_REPOSITORY" \
+              --notes "Built $(date -u +%Y-%m-%d)"
+          else
+            gh release create "$PACKAGE" ./*.pkg.tar.zst \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "$PACKAGE" \
+              --notes "Built $(date -u +%Y-%m-%d)"
+          fi
