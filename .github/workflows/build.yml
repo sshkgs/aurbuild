@@ -1,15 +1,15 @@
-name: Build AUR package
+name: Build AUR packages
 
 on:
   workflow_dispatch:
     inputs:
-      package:
-        description: AUR package name
+      packages:
+        description: AUR package names (comma or space separated)
         type: string
         required: true
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build:
@@ -19,47 +19,125 @@ jobs:
     defaults:
       run:
         shell: bash
-    env:
-      PACKAGE: ${{ inputs.package }}
-      GH_TOKEN: ${{ github.token }}
     steps:
       - name: Install build tools
         run: |
-          pacman -Syu --noconfirm --needed base-devel git sudo github-cli
+          pacman -Syu --noconfirm --needed base-devel git sudo
           useradd -m builder
-          echo 'builder ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/builder
+          echo 'builder ALL=(root) NOPASSWD: /usr/bin/pacman' > /etc/sudoers.d/builder
           mkdir -p /etc/makepkg.conf.d
-          cat > /etc/makepkg.conf.d/v4.conf <<'EOF'
-          CFLAGS+=" -march=x86-64-v4"
-          CXXFLAGS+=" -march=x86-64-v4"
+          # -march=native は後ろに追記せず置き換える(ランナー固有の命令が混ざるのを防ぐ)
+          # zz- は rust.conf などより後に読み込ませるため
+          cat > /etc/makepkg.conf.d/zz-v4.conf <<'EOF'
+          CFLAGS="${CFLAGS//-march=native/} -march=x86-64-v4"
+          CXXFLAGS="${CXXFLAGS//-march=native/} -march=x86-64-v4"
+          RUSTFLAGS="${RUSTFLAGS//-C target-cpu=native/} -C target-cpu=x86-64-v4"
+          PACKAGECARCH="x86_64_v4"
           EOF
-
-      - name: Build package
-        run: |
-          set -euo pipefail
-          git clone --depth 1 "https://aur.archlinux.org/$PACKAGE.git" work
-          chown -R builder:builder work
-          cd work
-          sudo -u builder makepkg -s --noconfirm
-          mkdir -p "$GITHUB_WORKSPACE/out"
-          cp ./*.pkg.tar.zst "$GITHUB_WORKSPACE/out/"
-
-      - name: Upload to release
-        run: |
-          set -euo pipefail
-          cd out
-          if gh release view "$PACKAGE" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release view "$PACKAGE" --repo "$GITHUB_REPOSITORY" \
-              --json assets --jq '.assets[].name' |
-            while read -r name; do
-              gh release delete-asset "$PACKAGE" "$name" --yes --repo "$GITHUB_REPOSITORY"
-            done
-            gh release upload "$PACKAGE" ./*.pkg.tar.zst --repo "$GITHUB_REPOSITORY"
-            gh release edit "$PACKAGE" --repo "$GITHUB_REPOSITORY" \
-              --notes "Built $(date -u +%Y-%m-%d)"
-          else
-            gh release create "$PACKAGE" ./*.pkg.tar.zst \
-              --repo "$GITHUB_REPOSITORY" \
-              --title "$PACKAGE" \
-              --notes "Built $(date -u +%Y-%m-%d)"
+          if ! grep -qw avx512vl /proc/cpuinfo; then
+            echo "::warning::このランナーはAVX-512非対応です。ビルド中に生成物を実行するパッケージは失敗することがあります。"
           fi
+
+      - name: Build packages
+        env:
+          PACKAGES: ${{ inputs.packages }}
+        run: |
+          set -euo pipefail
+
+          # 異体字セレクタが8文字以上連続していないか(バイト単位で検査)
+          VS='(\xEF\xB8[\x80-\x8F]|\xF3\xA0[\x84-\x87][\x80-\xBF]){8,}'
+          scan() {
+            local rc=0
+            LC_ALL=C grep -raqP "$VS" "$1" || rc=$?
+            [[ $rc -eq 1 ]]   # 「一致なし」だけを合格にする(エラーも不合格)
+          }
+
+          mkdir -p out
+          read -ra pkgs <<< "$(tr ',\n' '  ' <<< "$PACKAGES")"
+          if [[ ${#pkgs[@]} -eq 0 ]]; then
+            echo "No packages given" >&2
+            exit 1
+          fi
+
+          for pkg in "${pkgs[@]}"; do
+            if ! [[ "$pkg" =~ ^[a-z0-9@_+][a-z0-9@._+-]*$ ]]; then
+              echo "Invalid package name: $pkg" >&2
+              exit 1
+            fi
+            echo "=== Building $pkg ==="
+            git clone --depth 1 "https://aur.archlinux.org/$pkg.git" "work/$pkg"
+            if [[ ! -f "work/$pkg/PKGBUILD" ]]; then
+              echo "PKGBUILD not found: $pkg (split packageの場合はpkgbase名を指定)" >&2
+              exit 1
+            fi
+            if ! scan "work/$pkg"; then
+              echo "Suspicious characters (or scan error) in $pkg. Aborting." >&2
+              exit 1
+            fi
+            chown -R builder:builder "work/$pkg"
+            pushd "work/$pkg"
+            sudo -u builder makepkg -so --noconfirm
+            if ! scan src; then
+              echo "Suspicious characters (or scan error) in $pkg sources. Aborting." >&2
+              exit 1
+            fi
+            sudo -u builder makepkg -e --noconfirm
+            mkdir -p "$GITHUB_WORKSPACE/out/$pkg"
+            for f in ./*.pkg.tar.zst; do
+              # ":" は upload-artifact が拒否し、"~" 等は Releases で改名されるため置換
+              name="${f#./}"
+              cp "$f" "$GITHUB_WORKSPACE/out/$pkg/${name//[:~]/.}"
+            done
+            popd
+          done
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: packages
+          path: out
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    concurrency:
+      group: publish-aur-releases
+      cancel-in-progress: false
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: packages
+          path: out
+
+      - name: Upload to releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          assets() {
+            gh api "repos/$GITHUB_REPOSITORY/releases/tags/$1" --jq '.assets[].id'
+          }
+
+          for dir in out/*/; do
+            pkg="$(basename "$dir")"
+            echo "=== Publishing $pkg ==="
+            notes="Built $(date -u +%Y-%m-%d)"
+            if gh release view "$pkg" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+              # アップロード前のアセットIDを控え、残った古いものだけを削除する
+              old="$(assets "$pkg")"
+              gh release upload "$pkg" "$dir"*.pkg.tar.zst \
+                --clobber --repo "$GITHUB_REPOSITORY"
+              current="$(assets "$pkg")"
+              for id in $old; do
+                if grep -qxF "$id" <<< "$current"; then
+                  gh api -X DELETE "repos/$GITHUB_REPOSITORY/releases/assets/$id"
+                fi
+              done
+              gh release edit "$pkg" --repo "$GITHUB_REPOSITORY" --notes "$notes"
+            else
+              gh release create "$pkg" "$dir"*.pkg.tar.zst \
+                --repo "$GITHUB_REPOSITORY" --title "$pkg" --notes "$notes"
+            fi
+          done
